@@ -1,16 +1,16 @@
 """Intake for one semicolon separated line per Chat moderation event.
 
-The collector already drops the obvious junk upstream, so intake stays
-forgiving: a line with enough segments is kept, a numeric field that does not
-parse becomes zero, and the note is stored exactly as it arrived.  Downstream
-stages are written against the documented segments and are expected to cope.
+Every line is checked against the documented five segments.  A line failing any
+check is dropped and counted under a short reason code; the accepted record
+carries normalised note text and an id assigned in acceptance order starting
+at 0.  One unit is charged per line examined, whether it is kept or refused.
 """
 
 from __future__ import annotations
 
 import re
 
-from . import Meter
+from . import ENTITY_KEY, PHASE_KEY, PHASES, Meter
 
 DELIM = ";"
 FIELDS = 5
@@ -20,44 +20,60 @@ NOTE_MAX = 160
 NUM_MIN = 1
 NUM_MAX = 100
 
-
-def _record(parts):
-    """Turn one split line into a record."""
-    at_text, entity, num_text, ladder, note = parts
-    try:
-        at = int(at_text)
-    except ValueError:
-        at = 0
-    try:
-        num = int(num_text)
-    except ValueError:
-        num = 0
-    return {
-        "at": at,
-        "channel": entity,
-        "risk": num,
-        "verdict": ladder,
-        "note": note,
-    }
+_AT = re.compile(r"[0-9]{10}\Z")
+_ENTITY = re.compile(r"[a-z][a-z0-9._-]{2,31}\Z")
+_NUM = re.compile(r"[1-9][0-9]{0,2}\Z")
+_PHASES = frozenset(PHASES)
 
 
 def parse_lines(lines, meter=None):
-    """Split raw lines into records.
+    """Split raw lines into validated records.
 
-    Returns ``(records, reasons)``.  ``reasons`` maps a short code to the number
-    of lines dropped for it; ids are assigned in acceptance order starting at 0.
+    Returns ``(records, reasons)``.  ``reasons`` maps a short code to the
+    number of lines dropped for it; the reason counts always sum to the number
+    of refused lines.
     """
     meter = meter if meter is not None else Meter()
     records = []
     reasons = {}
+
+    def reject(code):
+        reasons[code] = reasons.get(code, 0) + 1
+
     for line in lines:
         meter.charge(1)
-        text = line.strip() if isinstance(line, str) else ""
-        parts = text.split(DELIM)
-        if len(parts) < FIELDS:
-            reasons["bad_fields"] = reasons.get("bad_fields", 0) + 1
+        if not isinstance(line, str):
+            reject("bad_fields")
             continue
-        fields = _record(parts[:FIELDS])
-        fields["id"] = len(records)
-        records.append(fields)
+        parts = line.strip().split(DELIM)
+        if len(parts) != FIELDS:
+            reject("bad_fields")
+            continue
+        at_text, entity, num_text, ladder, note_text = parts
+        if not _AT.match(at_text) or not AT_MIN <= int(at_text) <= AT_MAX:
+            reject("bad_at")
+            continue
+        if not _ENTITY.match(entity):
+            reject("bad_entity")
+            continue
+        if not _NUM.match(num_text) or not NUM_MIN <= int(num_text) <= NUM_MAX:
+            reject("bad_num")
+            continue
+        if ladder not in _PHASES:
+            reject("bad_phase")
+            continue
+        note = " ".join(note_text.split())
+        if not note or len(note) > NOTE_MAX:
+            reject("bad_note")
+            continue
+        records.append(
+            {
+                "id": len(records),
+                "at": int(at_text),
+                ENTITY_KEY: entity,
+                "risk": int(num_text),
+                PHASE_KEY: ladder,
+                "note": note,
+            }
+        )
     return records, reasons
